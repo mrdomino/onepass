@@ -175,3 +175,9 @@ impl fmt::Display for Span {
         write!(f, "{}–{}", self.start, self.start + self.len)
     }
 }
+
+impl Ast {
+    pub fn canonical(&self) -> Self {
+        todo!()
+    }
+}
