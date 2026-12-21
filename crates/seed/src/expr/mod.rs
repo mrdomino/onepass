@@ -9,6 +9,7 @@ mod node;
 mod parse;
 mod repr;
 pub(crate) mod size;
+mod syntax;
 mod util;
 
 use std::{
