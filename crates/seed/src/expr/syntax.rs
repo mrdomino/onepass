@@ -5,8 +5,8 @@ use core::{error, fmt};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Error {
-    span: Span,
-    kind: ErrorKind,
+    pub span: Span,
+    pub kind: ErrorKind,
 }
 impl error::Error for Error {}
 
@@ -46,6 +46,7 @@ pub enum ErrorKind {
     InvalidRangeEntry(char, char),
     InvalidGeneratorLike(String),
     InvalidCountLike(String),
+    Nom(nom::error::ErrorKind),
 }
 
 impl fmt::Display for ErrorKind {
@@ -77,6 +78,7 @@ impl fmt::Display for ErrorKind {
                 f,
                 "invalid count-like form {{{s}}} (supported: {{[[a],]b}})"
             ),
+            Nom(kind) => write!(f, "internal error: {kind:?}"),
         }
     }
 }
@@ -142,15 +144,15 @@ pub enum PosixKind {
 }
 
 pub struct List {
-    span: Span,
-    parens: bool,
-    inner: Vec<Ast>,
+    pub span: Span,
+    pub parens: bool,
+    pub inner: Vec<Ast>,
 }
 
 pub struct Count {
-    span: Span,
-    inner: Ast,
-    kind: CountKind,
+    pub span: Span,
+    pub inner: Ast,
+    pub kind: CountKind,
 }
 
 pub enum CountKind {
@@ -166,8 +168,8 @@ pub struct Generator {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Span {
-    start: usize,
-    len: usize,
+    pub start: usize,
+    pub len: usize,
 }
 
 impl fmt::Display for Span {

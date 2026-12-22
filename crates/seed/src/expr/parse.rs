@@ -3,19 +3,25 @@
 use core::str::{FromStr, from_utf8};
 
 use nom::{
-    AsChar, Finish, IResult, Input, Parser,
+    AsChar, Finish, Input as InputT, Parser,
     branch::alt,
     bytes::complete::{is_not, tag, take_while_m_n, take_while1},
-    character::complete::{anychar, char, none_of, u32},
+    character::complete::{anychar, char, none_of, one_of, u32},
     combinator::{
-        all_consuming, cut, fail, map, map_opt, map_res, not, opt, peek, success, value, verify,
+        all_consuming, cut, map, map_opt, map_res, not, opt, peek, success, value, verify,
     },
-    error::{Error as NomError, ParseError},
+    error::ParseError,
     multi::{fold, many1},
-    sequence::{delimited, preceded, separated_pair},
+    sequence::{delimited, preceded, separated_pair, terminated},
 };
+use nom_locate::LocatedSpan;
 
-use super::{Context, Expr, Node, chars::Chars, generator::Generator};
+use super::{
+    Context, Expr, Node,
+    chars::Chars,
+    generator::Generator,
+    syntax::{self, Ast, Count, CountKind, Error, ErrorKind, List, Span},
+};
 
 enum StringFragment<'a> {
     Verbatim(&'a str),
@@ -33,7 +39,23 @@ enum Brace {
     Square,
 }
 
-pub type Error = NomError<String>;
+type Input<'a> = LocatedSpan<&'a str>;
+type IResult<'a, T> = nom::IResult<Input<'a>, T, Error>;
+
+impl<'a> ParseError<Input<'a>> for Error {
+    fn from_error_kind(input: Input<'a>, kind: nom::error::ErrorKind) -> Self {
+        Error {
+            span: Span {
+                start: input.location_offset(),
+                len: 0,
+            },
+            kind: syntax::ErrorKind::Nom(kind),
+        }
+    }
+    fn append(_: Input<'a>, _: nom::error::ErrorKind, other: Self) -> Self {
+        other
+    }
+}
 
 // Expr {{{1
 
@@ -180,45 +202,88 @@ impl Expr {
 // Node {{{1
 // Top {{{2
 
-impl FromStr for Node {
-    type Err = Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Ok(parse_node(s)?)
-    }
-}
-
-/// Parse a [`Node`].
-///
-/// This function is identical to [`Node::from_str`] (and [`Expr::parse`]) aside from the return
-/// and error types.
-pub fn parse_node(input: &str) -> Result<Node, NomError<&'_ str>> {
-    all_consuming(parse_node_inner)
-        .parse(input)
+/// Parse a schema to [`Ast`].
+pub fn parse(input: &str) -> Result<Ast, Error> {
+    all_consuming(ast_inner)
+        .parse(Input::new(input))
         .finish()
         .map(|(_, node)| node)
 }
 
-fn parse_node_inner(input: &str) -> IResult<&str, Node> {
-    map(many1(parse_count), Node::from_iter).parse(input)
+fn fail<'a, T>(span: Span, kind: ErrorKind) -> IResult<'a, T> {
+    Err(nom::Err::Failure(Error { span, kind }))
 }
 
-fn parse_count(input: &str) -> IResult<&str, Node> {
-    let count = alt((
-        verify(separated_pair(u32, char(','), u32), |&(a, b)| a <= b),
-        map(u32, |n| (n, n)),
-        map(preceded(char(','), u32), |n| (0, n)),
-    ));
-    let inner = (parse_single, opt(many1(braced(Brace::Curly, count))));
-    map(inner, |(mut node, count)| {
-        for (a, b) in count.into_iter().flatten() {
-            node = Node::Count(Box::new(node), a, b);
-        }
-        node
-    })
+fn spanned<'a, T>(
+    mut p: impl Parser<Input<'a>, Output = T, Error = Error>,
+) -> impl FnMut(Input<'a>) -> IResult<'a, (Span, T)> {
+    move |i| {
+        let (rest, t) = p.parse(i)?;
+        Ok((rest, (between(i, rest), t)))
+    }
+}
+
+fn between(a: Input<'_>, b: Input<'_>) -> Span {
+    let start = a.location_offset();
+    let len = b.location_offset() - start;
+    Span { start, len }
+}
+
+fn ast_inner(input: Input<'_>) -> IResult<Ast> {
+    let (rest, open) = opt(char('(')).parse(input)?;
+    let parens = open.is_some();
+    let (rest, inner) = many1(count).parse(rest)?;
+    let (rest, _) = if parens {
+        cut(char(')')).parse(rest)?
+    } else {
+        success('.').parse(rest)?
+    };
+    let span = between(input, rest);
+    let ast = match (parens, inner.len()) {
+        (_, 0) => unreachable!(),
+        (false, 1) => inner.into_iter().next().unwrap(),
+        _ => Ast::List(Box::new(List {
+            span,
+            parens,
+            inner,
+        })),
+    };
+    Ok((rest, ast))
+}
+
+fn count_kind(input: Input<'_>) -> IResult<CountKind> {
+    let inner = move |i| {
+        alt((
+            map(u32, CountKind::Single),
+            map(preceded(char(','), u32), CountKind::ToMax),
+            // TODO verify range full
+            map(separated_pair(u32, char(','), u32), |(a, b)| {
+                CountKind::Range(a, b)
+            }),
+        ))
+        .parse(i)
+    };
+    braced(
+        Brace::Curly,
+        preceded(
+            peek(verify(anychar, |&c| c == ',' || c.is_ascii_digit())),
+            cut(inner),
+        ),
+    )
     .parse(input)
 }
 
-fn parse_single(input: &str) -> IResult<&str, Node> {
+fn count(input: Input<'_>) -> IResult<Ast> {
+    let (rest, mut inner) = single(input)?;
+    let (rest, kinds) = opt(many1(spanned(count_kind))).parse(rest)?;
+    for (span, kind) in kinds.into_iter().flatten() {
+        inner = Ast::Count(Box::new(Count { span, inner, kind }));
+    }
+    Ok((rest, inner))
+}
+
+fn single(input: Input<'_>) -> IResult<Ast> {
+    /*
     alt((
         map(parse_chars, Node::Chars),
         map(parse_literal, Node::Literal),
@@ -226,6 +291,8 @@ fn parse_single(input: &str) -> IResult<&str, Node> {
         parse_list,
     ))
     .parse(input)
+    */
+    todo!()
 }
 
 fn parse_list(input: &str) -> IResult<&str, Node> {
@@ -410,8 +477,8 @@ fn parse_generator_verbatim(input: &str) -> IResult<&str, &str> {
 
 fn braced<I, O, E, F>(brace: Brace, inner: F) -> impl Parser<I, Output = O, Error = E>
 where
-    I: Input,
-    <I as Input>::Item: AsChar,
+    I: InputT,
+    <I as InputT>::Item: AsChar,
     E: ParseError<I>,
     F: Parser<I, Output = O, Error = E>,
 {
